@@ -1,1 +1,0 @@
-const r=await fetch('https://api.telegram.org/bot'+process.env.BOT_TOKEN+'/getUpdates');if(!r.ok)throw Error('Telegram HTTP '+r.status);for(const {message:m} of (await r.json()).result)if(m)console.log(m.chat.title??m.chat.type,m.chat.id,'sender',m.from?.id);
