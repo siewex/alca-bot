@@ -5,30 +5,62 @@ import time
 from html import escape
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 STATE = Path(__file__).with_name("alca-state.json")
 BASE = "https://dynastyrewired.com/api/developer/v1/leagues/cfb27-5385379/seasons/current/"
 cache = {}
 
 
-def request(url, body=None, headers=None):
+class ServiceError(RuntimeError):
+    pass
+
+
+def diagnostic(exc):
+    return str(exc) if isinstance(exc, ServiceError) else type(exc).__name__
+
+
+def request(url, body=None, headers=None, *, source):
     req = Request(url, headers=headers or {})
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "ALCA-League-Bot/1.1")
     if body is not None:
         req.add_header("Content-Type", "application/json")
         req.data = json.dumps(body).encode()
-    with urlopen(req, timeout=45) as response:
-        return json.load(response)
+    try:
+        with urlopen(req, timeout=45) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        with exc:
+            raw = exc.read(8192)
+        try:
+            obj = json.loads(raw)
+        except (ValueError, UnicodeError):
+            obj = {}
+        detail = "Сервер вернул ответ без описания ошибки JSON"
+        if isinstance(obj, dict):
+            err = obj.get("error")
+            fields = err if isinstance(err, dict) else obj
+            parts = [fields.get("code"), fields.get("message"), obj.get("description"),
+                     err if isinstance(err, str) else None, obj.get("requestId")]
+            detail = " · ".join(str(p) for p in parts if p) or detail
+        for key in ("BOT_TOKEN", "DR_API_TOKEN"):
+            if os.getenv(key):
+                detail = detail.replace(os.environ[key], "[скрыто]")
+        raise ServiceError(f"{source} HTTP {exc.code} — {' '.join(detail.split())[:400]}") from None
 
 
 def telegram(method, **params):
-    result = request("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/" + method, params)
+    result = request("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/" + method, params,
+                     source="Telegram /" + method)
     return result["result"]
 
 
 def dataset(name):
     now = time.monotonic()
     if name not in cache or now - cache[name][0] >= 60:
-        value = request(BASE + name, headers={"Authorization": "Bearer " + os.environ["DR_API_TOKEN"]})
+        value = request(BASE + name, headers={"Authorization": "Bearer " + os.environ["DR_API_TOKEN"]},
+                        source="Dynasty Rewired /" + name)
         cache[name] = now, value
     return cache[name][1]
 
@@ -145,19 +177,20 @@ def main():
             try:
                 advance(state)
             except Exception as exc:
-                print("Расписание:", type(exc).__name__, getattr(exc, "code", ""), flush=True)
+                print("Расписание:", diagnostic(exc), flush=True)
         try:
             updates = telegram("getUpdates", offset=state["offset"], timeout=25, allowed_updates=["message"])
             for update in updates:
                 try:
                     handle(update.get("message", {}), username, state)
                 except Exception as exc:
-                    print("Команда:", type(exc).__name__, getattr(exc, "code", ""), flush=True)
-                    send("Не удалось получить данные. Попробуй позже.")
+                    print("Команда:", diagnostic(exc), flush=True)
+                    if not diagnostic(exc).startswith("Telegram /sendMessage"):
+                        send("Не удалось получить данные. Попробуй позже.")
                 state["offset"] = update["update_id"] + 1
                 save(state)
         except Exception as exc:
-            print("Telegram:", type(exc).__name__, getattr(exc, "code", ""), flush=True)
+            print("Получение сообщений:", diagnostic(exc), flush=True)
             time.sleep(5)
 
 
