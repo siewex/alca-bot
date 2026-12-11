@@ -211,7 +211,10 @@ def report(cmd, args):
             abilities = [str(a.get("name") or "") for a in d.get("abilities",[]) if a.get("playerId")==p["playerId"]]
             ratings = ", ".join(f"{k} {v}" for k,v in (p.get("ratings") or {}).items() if v is not None)
             return " · ".join(lines)+"\nРейтинги: "+escape(ratings or "—")+"\nАбилки: "+escape(", ".join(abilities) or "—")
-        return table(school["name"] + " · позиция · игрок · курс · OVR", d["players"],
+        players = sorted(d["players"], key=lambda p: (
+            -(p["overall"] if p.get("overall") is not None else -1), p["name"].casefold()
+        ))
+        return table(school["name"] + " · позиция · игрок · курс · OVR", players,
                      ["position","name","year","overall"], page)
     if cmd == "games":
         if args and not valid_id(query):
