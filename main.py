@@ -116,21 +116,118 @@ def send(text, chat=None):
     telegram("sendMessage", chat_id=chat, text=page, parse_mode="HTML")
 
 
+def finals(week):
+    return [g for g in week["games"] if g["status"] == "final"
+            and (g.get("homeUserControlled") or g.get("awayUserControlled"))
+            and None not in (g.get("awayScore"), g.get("homeScore"))]
+
+
+def recap(chat, state, season, week, games, auto=False):
+    from cards import publish, render
+    delivered = state.setdefault("published_cards", []) if auto else []
+    waiting = []
+    ready = {}
+    for game in games:
+        key = f'{season}/{game["gameId"]}'
+        if key in delivered:
+            continue
+        try:
+            path = f'/seasons/{season}/box-scores/' + quote(str(game["gameId"]), safe="")
+            box = league_api(path)["data"]
+        except ServiceError as exc:
+            if " HTTP 404 " not in str(exc):
+                raise
+            box = {}
+        if not box.get("players"):
+            waiting.append(game)
+            continue
+        ready[key] = render(game, box, week, season, state, telegram)
+    caption = f'ALCA · {season} · {week["label"]}'
+    keys = list(ready)
+    for start in range(0, len(keys), 10):
+        batch = keys[start:start+10]
+        publish(chat, [ready[k] for k in batch], caption)
+        if auto:
+            delivered.extend(batch)
+            save(state)
+    if waiting and not auto:
+        scores = [f'{escape(g["awayName"])} {g["awayScore"]}–{g["homeScore"]} {escape(g["homeName"])}'
+                  for g in waiting]
+        send("Ждём статистику игроков\n" + "\n".join(scores), chat)
+    return bool(waiting)
+
+
+def manual_cards(cmd, args, chat, state):
+    snapshot = dataset("schedule")
+    data = snapshot["data"]
+    if data.get("reviewRequired"):
+        return send("Лига проверяет результаты. Повтори запрос позже.", chat)
+    query = " ".join(args)
+    if cmd == "/card":
+        for week in data["weeks"]:
+            for game in week["games"]:
+                if str(game["gameId"]) == query and game["status"] == "final" and None not in (
+                        game.get("awayScore"), game.get("homeScore")):
+                    return recap(chat, state, snapshot["season"], week, [game])
+        return send("Укажи ID завершённой игры из /games.", chat)
+    if query:
+        week = week_for(data, query)
+    else:
+        current = week_for(data)
+        weeks = data["weeks"]
+        before = weeks[:weeks.index(current)] if current else weeks
+        week = next((w for w in reversed(before) if finals(w)), None)
+    if not week or not finals(week):
+        return send("Завершённых матчей участников пока нет. Пример запроса /recap 3", chat)
+    recap(chat, state, snapshot["season"], week, finals(week))
+
+
 def advance(state):
     report = dataset("schedule")
     data = report["data"]
-    week = week_for(data)
-    if not week or data.get("reviewRequired") or data["state"] != "available":
+    if data.get("reviewRequired") or data["state"] != "available":
         return
-    key = f'{report["season"]}/{week["id"]}'
-    if state.get("week") != key:
-        if state.get("week"):
+    week = week_for(data)
+    season = report["season"]
+    previous = state.get("week")
+    key = f'{season}/{week["id"]}' if week else None
+    now = time.time()
+    if key and previous != key:
+        if previous:
             send("📣 <b>Адванс!</b>\n" + schedule(week, state))
+            state.setdefault("recaps", {})[previous] = {"created": now, "next": now}
         state["week"] = key
         save(state)
+    for old_key, job in list(state.get("recaps", {}).items()):
+        if now < job["next"]:
+            continue
+        old_year, old_id = old_key.split("/",1)
+        job["next"] = now + min(3600, 300 * 2 ** min(job.get("attempt", 0), 4))
+        job["attempt"] = job.get("attempt", 0) + 1
+        save(state)
+        if now - job["created"] > 86400:
+            print("Истекло ожидание бокс-скоров", old_key, flush=True)
+            del state["recaps"][old_key]
+            save(state)
+            continue
+        source = data if old_year == str(season) else league_api(f"/seasons/{old_year}/schedule")["data"]
+        if source.get("reviewRequired") or source.get("state") != "available":
+            continue
+        old = next((w for w in source["weeks"] if str(w["id"]) == old_id), None)
+        if not old:
+            continue
+        pending = recap(os.environ["ALCA_CHAT_ID"], state, old_year, old, finals(old), auto=True)
+        unfinished = any((g.get("homeUserControlled") or g.get("awayUserControlled"))
+                         and g["status"] != "final" for g in old["games"])
+        if not pending and not unfinished and job["attempt"] >= 2:
+            del state["recaps"][old_key]
+            save(state)
+
 
 
 COMMANDS = {
+    "recap": "Карточки прошлой недели или /recap 3",
+    "card": "Карточка матча · /card ID из /games",
     "help": "Справка и примеры команд", "week": "Матчи участников текущей недели",
     "schedule": "Расписание · /schedule 3", "remaining": "Осталось сыграть",
     "top25": "Рейтинг · media, coaches или playoff", "league": "Сезон и состояние лиги",
@@ -320,7 +417,9 @@ def handle(message, username, state):
         pending = None
     else:
         cmd, word, args = "/setemoji", "", []
-    if cmd in ("/week", "/schedule", "/remaining"):
+    if cmd in ("/recap", "/card"):
+        manual_cards(cmd, args, chat, state)
+    elif cmd in ("/week", "/schedule", "/remaining"):
         week = week_for(dataset("schedule")["data"], " ".join(args))
         reply(schedule(week, state, cmd == "/remaining") if week else "Этой недели пока нет в расписании.")
     elif cmd == "/setemoji":
