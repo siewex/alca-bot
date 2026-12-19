@@ -1,9 +1,9 @@
-"""ALCA Telegram bot. Python 3.11+, standard library."""
+"""ALCA Telegram bot. Python 3.11+ with optional Pillow scorecards."""
 from functools import lru_cache
 from io import BytesIO
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
     graphics_error = None
 except (ImportError, OSError) as exc:
     graphics_error = str(exc)
@@ -127,28 +127,15 @@ def send(text, chat=None):
     telegram("sendMessage", chat_id=chat, text=page, parse_mode="HTML")
 
 
-GOLD = "#ffca48"
-WHITE = "#fafbff"
-MUTED = "#bbc2cf"
+# Player stats, not team totals. See https://dynastyrewired.com/developer/data
+# PRRT counts catches. PRCP is unlabeled and must never be used as a fallback.
 CATEGORIES = [
     ("ПАС", "PASS", "PSPY", [("PSPA", "att"), ("PSPY", "yds"), ("PSPT", "TD"), ("PSPI", "INT")]),
     ("ВЫНОС", "RUSH", "PSRY", [("PSRA", "car"), ("PSRY", "yds"), ("PSRT", "TD")]),
-    ("ПРИЁМ", "REC", "PRYD", [("PRCP", "rec"), ("PRYD", "yds"), ("PRTD", "TD")]),
+    ("ПРИЁМ", "REC", "PRYD", [("PRRT", "rec"), ("PRYD", "yds"), ("PRTD", "TD")]),
     ("ЗАЩИТА", "DEF", "PSTT", [("PSTT", "TKL"), ("PSDS", "SCK"), ("PDIT", "INT"),
                               ("PDFF", "FF"), ("PDDT", "TD")]),
 ]
-
-
-@lru_cache(maxsize=64)
-def font(size, bold=True):
-    names = ("DejaVuSans-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf") if bold else (
-        "DejaVuSans.ttf", "arial.ttf", "LiberationSans-Regular.ttf")
-    for name in names:
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            continue
-    return ImageFont.load_default(size=size)
 
 
 def leaders(players, team_id):
@@ -195,7 +182,7 @@ def logo(icon, telegram):
     path = telegram("getFile", file_id=sticker["file_id"])["file_path"]
     with urlopen("https://api.telegram.org/file/bot" + os.environ["BOT_TOKEN"] + "/" + path, timeout=8) as r:
         image = Image.open(BytesIO(r.read())).convert("RGBA")
-    image.thumbnail((104, 104), Image.Resampling.LANCZOS)
+    image.thumbnail((288, 288), Image.Resampling.LANCZOS)
     return image
 
 
@@ -238,9 +225,13 @@ ALIASES = {
 }
 
 
-def school(name):
+def school_key(name):
     key = " ".join(name.casefold().replace(".", "").replace("-", " ").split())
-    return SCHOOLS.get(ALIASES.get(key, key), (None, None))
+    return ALIASES.get(key, key)
+
+
+def school(name):
+    return SCHOOLS.get(school_key(name), (None, None))
 
 
 def match_conference(game, week):
@@ -277,70 +268,247 @@ def cached_badge(icon, telegram):
     return badge
 
 
-def render(game, box, week, season, state, telegram):
-    image = Image.new("RGB", (1320, 790), "#090e18")
+# Curated accents stay legible on a dark background, even for very dark team logos.
+TEAM_COLORS = {
+    "tulane": "#39c4aa", "north carolina": "#7bb6ea", "pitt": "#3678ed",
+    "virginia tech": "#ec6525", "wake forest": "#ccae71", "virginia": "#ff792c",
+    "west virginia": "#ffbd25", "nc state": "#ef344a", "arkansas": "#d62947",
+    "smu": "#3473f2", "mississippi state": "#b83a5f", "maryland": "#ec2649",
+    "south carolina": "#be3254", "ole miss": "#69abe5", "clemson": "#ff692e",
+    "lsu": "#9365ee", "colorado": "#cfb880", "wisconsin": "#ea243e",
+    "missouri": "#ffbf27", "northwestern": "#9c66ed", "kansas": "#337cff",
+    "minnesota": "#bc344f", "iowa": "#ffcc29", "illinois": "#ff672c",
+    "utsa": "#ff802e", "california": "#3274cf", "houston": "#eb254c",
+    "oklahoma state": "#ff671b", "oregon state": "#ff6525", "oklahoma": "#da2447",
+    "stanford": "#db3046", "oregon": "#0ac070",
+}
+GOLD, WHITE, MUTED = "#ffce46", "#f7f9ff", "#b9c3d2"
+FONTS = {
+    "score": "Anton-Regular.ttf",
+    "wordmark": "Barlow-BlackItalic.ttf",
+    "display": "BarlowCondensed-Bold.ttf",
+    "name": "Barlow-Bold.ttf",
+    "stats": "Barlow-SemiBold.ttf",
+}
+
+
+@lru_cache(maxsize=96)
+def font(size, style):
+    # Load from memory so repeated renders don't keep font files open on Windows.
+    try:
+        data = (Path(__file__).with_name("fonts") / FONTS[style]).read_bytes()
+        return ImageFont.truetype(BytesIO(data), size)
+    except OSError:
+        for fallback in ("DejaVuSans-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf"):
+            try:
+                return ImageFont.truetype(fallback, size)
+            except OSError:
+                continue
+        return ImageFont.load_default(size=size)
+
+
+def label(draw, x, y, value, size, width, style="name", color=WHITE, align="center", spacing=0):
+    """Keep long labels inside their column. Use a common baseline for player names."""
+    text = str(value).strip().replace("\n", " ")[:100]
+    if not text:
+        return
+    spacing = min(spacing, width // (2 * len(text)))
+    while True:
+        face = font(size, style)
+        left, top, right, bottom = face.getbbox(text)
+        length = right - left
+        if spacing:
+            length = sum(face.getlength(c) for c in text) + spacing * (len(text) - 1)
+        if length <= width or len(text) <= 1:
+            break
+        if size > 17:
+            size = max(17, min(size - 1, int(size * width / length)))
+        else:
+            text = text[:-2].rstrip() + "…"
+    if align == "right":
+        x -= length
+    elif align == "center":
+        x -= length / 2
+    if style == "name" and text != "—":
+        _, top, _, bottom = face.getbbox("H")
+    x, y = round(x - left), round(y - (top + bottom) / 2)
+    if spacing:
+        for char in text:
+            draw.text((round(x), y), char, font=face, fill=color)
+            x += face.getlength(char) + spacing
+    else:
+        draw.text((x, y), text, font=face, fill=color)
+
+
+def fit_badge(badge, width, height):
+    if badge is None:
+        return None
+    bounds = badge.getbbox()
+    if not bounds:
+        return None
+    mark = badge.crop(bounds)
+    scale = min(width / mark.width, height / mark.height)
+    return mark.resize((max(1, round(mark.width * scale)), max(1, round(mark.height * scale))),
+                       Image.Resampling.LANCZOS)
+
+
+def paste_badge(image, badge, x, y, width, height, outline):
+    """Give transparent Telegram emoji a light keyline on dark team colors."""
+    mark = fit_badge(badge, width, height)
+    if mark is None:
+        return False
+    alpha = Image.new("L", (mark.width + 48, mark.height + 48))
+    alpha.paste(mark.getchannel("A"), (24, 24))
+    border = alpha.filter(ImageFilter.MaxFilter(2 * outline + 1)).filter(ImageFilter.GaussianBlur(0.65))
+    left, top = x - alpha.width // 2, y - alpha.height // 2
+    image.paste("#060914", (left, top + 6), border.filter(ImageFilter.GaussianBlur(9)))
+    image.paste(WHITE, (left, top), border)
+    image.paste(mark, (left + 24, top + 24), mark)
+    return True
+
+
+def team_panel(color, badge, home):
+    """One side of the scoreboard, fading to the same neutral center."""
+    w, h = 720, 418
+    base = "#0c1019"
+    # Small one-dimensional masks keep the gradients fast and Pillow-only.
+    across = Image.new("L", (w, 1))
+    across.putdata([round(205 * max(0, 1 - x / 635) ** 1.65) for x in range(w)])
+    vertical = Image.new("L", (1, h))
+    vertical.putdata([round(255 * (1 - 0.72 * ((y - 187) / 231) ** 2)) for y in range(h)])
+    tint = ImageChops.multiply(across.resize((w, h)), vertical.resize((w, h)))
+    panel = Image.new("RGB", (w, h), base)
+    panel.paste(color, (0, 0), tint)
+    ink = ImageDraw.Draw(panel, "RGBA")
+    for start, width, opacity in ((-53, 146, 34), (111, 12, 34), (406, 74, 16), (496, 3, 35)):
+        end = start - 166
+        ink.polygon([(start, 0), (start + width, 0), (end + width, h), (end, h)], (0, 0, 0, opacity))
+    for y in range(5, h, 11):
+        for x in range(4 + (y // 11 % 2) * 5, 270, 11):
+            ink.ellipse((x, y, x + 2, y + 2), (255, 255, 255, round(52 * (1 - x / 270))))
+    if home:
+        panel = panel.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    # Mirror the light, never the logo itself.
+    mark = fit_badge(badge, 670, 515)
+    if mark is not None:
+        cx = w - 102 if home else 102
+        shadow = mark.getchannel("A").point(lambda a: a * 0.17)
+        panel.paste("#080b15", (cx - mark.width // 2, 184 - mark.height // 2), shadow)
+    panel.paste(color, (0, h - 5, w, h))
+    return panel
+
+
+@lru_cache(maxsize=4)
+def category_icon(code):
+    # Draw once at high resolution to keep thin strokes smooth in Telegram.
+    icon = Image.new("RGBA", (192, 192))
+    pen = ImageDraw.Draw(icon)
+
+    def line(*points):
+        pen.line([(x * 4, y * 4) for x, y in points], GOLD, width=12, joint="curve")
+
+    if code == "PASS":
+        pen.ellipse((4, 43, 188, 149), outline=GOLD, width=12)
+        line((12, 14), (12, 34))
+        line((36, 14), (36, 34))
+        line((18, 24), (30, 24))
+        for x in (20, 24, 28):
+            line((x, 21), (x, 27))
+        icon = icon.rotate(36, resample=Image.Resampling.BICUBIC)
+    elif code == "RUSH":
+        line((17, 7), (28, 24), (11, 41))
+        line((32, 7), (43, 24), (26, 41))
+        line((5, 18), (15, 18))
+        line((1, 26), (14, 26))
+    elif code == "REC":
+        pen.ellipse((27, 27, 165, 165), outline=GOLD, width=12)
+        pen.ellipse((76, 76, 116, 116), fill=GOLD)
+        line((24, 1), (24, 13))
+        line((24, 35), (24, 47))
+        line((1, 24), (13, 24))
+        line((35, 24), (47, 24))
+    else:
+        line((24, 3), (42, 10), (40, 26), (35, 35), (24, 44),
+             (13, 35), (8, 26), (6, 10), (24, 3), (26, 4))
+        line((24, 12), (24, 34))
+    return icon.resize((42, 42), Image.Resampling.LANCZOS)
+
+
+def gold_shape(image, points):
+    """Smooth the slanted edges of the small scoreboard accents."""
+    xs, ys = zip(*points)
+    left, top = min(xs) - 1, min(ys) - 1
+    w, h = max(xs) - left + 2, max(ys) - top + 2
+    alpha = Image.new("L", (4 * w, 4 * h))
+    ImageDraw.Draw(alpha).polygon([((x - left) * 4, (y - top) * 4) for x, y in points], 255)
+    image.paste(GOLD, (left, top), alpha.resize((w, h), Image.Resampling.LANCZOS))
+
+
+def draw_scoreboard(image, game, week, season, state, telegram):
     draw = ImageDraw.Draw(image)
-    russian = font(22).getname()[0] != "Aileron"
+    records = {str(r["teamId"]): r.get("record") for r in week.get("records", [])}
+    for side, home in (("away", False), ("home", True)):
+        name = game[side + "Name"]
+        icon = school(name)[1] or state.get("icons", {}).get(name.lower())
+        badge = cached_badge(icon, telegram)
+        color = TEAM_COLORS.get(school_key(name), "#5882c4" if home else "#cc596c")
+        image.paste(team_panel(color, badge, home), (720 if home else 0, 0))
+        cx = 1200 if home else 240
+        if not paste_badge(image, badge, cx, 191, 245, 144, 4):
+            initials = "".join(w[0] for w in name.split())
+            label(draw, cx, 188, (initials if len(initials) > 1 else name[:3]).upper(),
+                  106, 250, "wordmark")
+        label(draw, cx, 311, name.upper(), 53, 420, "display")
+        record = records.get(str(game.get(side + "TeamId")))
+        venue = side.upper()
+        if record:
+            venue += "  •  " + str(record).replace("-", "–")
+        label(draw, cx, 365, venue, 26, 380, "name", "#e7ebf3", spacing=2)
 
-    def label(x, y, value, size, width, color=WHITE, anchor="mm", bold=True):
-        text = str(value)
-        while size > 13 and draw.textlength(text, font=font(size, bold)) > width:
-            size -= 1
-        draw.text((x, y), text, font=font(size, bold), fill=color, anchor=anchor)
-
-    draw.rounded_rectangle((36, 34, 1284, 755), 30, "#111925", "#344154", 2)
-    label(74, 84, "ALCA", 34, 110, GOLD, "lm")
-    title = week["label"]
-    if russian and title.startswith("Week "):
-        title = title.replace("Week ", "Неделя ", 1)
-    label(198, 85, f"{season}   /   {title}", 26, 760, WHITE, "lm")
-    draw.rounded_rectangle((1105, 59, 1244, 107), 24, GOLD)
-    label(1174, 84, "FINAL", 24, 115, "#161922")
+    # League wordmark, week and (for in-conference games) the conference badge.
+    for x in (53, 68, 83):
+        gold_shape(image, [(x, 72), (x + 11, 72), (x + 25, 38), (x + 14, 38)])
+    label(draw, 109, 55, "ALCA", 49, 155, "wordmark", align="left")
+    label(draw, 720, 55, f'{season}  /  {week["label"].upper()}', 29, 780, spacing=3)
     conference = match_conference(game, week)
     if conference:
         badge = cached_badge(CONFERENCES[conference][0], telegram)
-        draw.rounded_rectangle((966, 51, 1084, 115), 18, "#f2f4f7")
-        if badge:
-            mark = badge.crop(badge.getbbox())
-            mark.thumbnail((96, 54), Image.Resampling.LANCZOS)
-            image.paste(mark, (1025-mark.width//2, 83-mark.height//2), mark)
-        else:
-            label(1025, 83, conference.upper(), 23, 104, "#132138")
-    records = {str(r["teamId"]): r.get("record") for r in week.get("records", [])}
-    for side, other, left in [("away", "home", True), ("home", "away", False)]:
-        x = 38 if left else 661
-        score = game[side+"Score"]
-        winner = score > game[other+"Score"]
-        draw.rectangle((x, 130, x+620, 334), "#30271b" if winner else "#182334")
-        draw.rectangle((x, 330, x+620, 335), GOLD if winner else "#617995")
-        name = game[side+"Name"]
-        team_id = game.get(side+"TeamId")
-        center = 134 if left else 1186
-        icon = school(name)[1] or state.get("icons", {}).get(name.lower())
-        badge = cached_badge(icon, telegram)
-        draw.ellipse((center-64, 165, center+64, 293), "#f2f4f7")
-        if badge:
-            image.paste(badge, (center-badge.width//2, 229-badge.height//2), badge)
-        else:
-            initials = "".join(w[0] for w in name.split())
-            label(center, 229, (initials if len(initials)>1 else name[:3]).upper(), 39, 105, "#132138")
-        pos, anchor = (222, "lm") if left else (1098, "rm")
-        record = records.get(str(team_id))
-        label(pos, 210 if record else 229, name.upper(), 38, 243, WHITE, anchor)
-        if record:
-            label(pos, 257, record, 25, 230, MUTED, anchor, False)
-        label(558 if left else 762, 224, score, 113, 165, GOLD if winner else WHITE)
-        rows = leaders(box["players"], team_id)
-        for i, (player, stats) in enumerate(rows):
-            y = 389 + 100*i
-            label(548 if left else 772, y-15, player, 29, 473, WHITE, "rm" if left else "lm")
-            label(548 if left else 772, y+21, stats, 23, 473, MUTED, "rm" if left else "lm", False)
-    for i, category in enumerate(CATEGORIES):
-        y = 389 + 100*i
+        if not paste_badge(image, badge, 1330, 55, 102, 57, 2):
+            label(draw, 1330, 55, conference.upper(), 34, 160, "display")
+    # Keep both numbers at the same scale, including three-digit results.
+    away, home = game["awayScore"], game["homeScore"]
+    size = 219 if max(len(str(away)), len(str(home))) <= 2 else 148
+    for cx, score, other in [(559, away, home), (881, home, away)]:
+        label(draw, cx, 202, score, size, 239, "score", WHITE if score >= other else "#c5cdd9")
+    draw.rectangle((696, 191, 744, 208), "#777f8f")
+    if away != home:
+        x, dx = (405, 20) if away > home else (1035, -20)
+        gold_shape(image, [(x, 184), (x, 218), (x + dx, 201)])
+    gold_shape(image, [(650, 330), (804, 330), (790, 379), (636, 379)])
+    label(draw, 720, 354, "FINAL", 30, 137, "name", "#10141c", spacing=3)
+
+
+def render(game, box, week, season, state, telegram):
+    image = Image.new("RGB", (1440, 1030), "#10141c")
+    draw_scoreboard(image, game, week, season, state, telegram)
+    draw = ImageDraw.Draw(image)
+    for start, end in [(64, 551), (889, 1376)]:
+        draw.line((start, 474, end, 474), "#353d49", 2)
+    label(draw, 720, 474, "GAME LEADERS", 28, 306, "name", MUTED, spacing=4)
+
+    sides = [leaders(box["players"], game.get(side + "TeamId")) for side in ("away", "home")]
+    for i, (_, code, _, _) in enumerate(CATEGORIES):
+        y = 566 + i * 128
         if i:
-            draw.line((75, y-50, 1245, y-50), "#334052", 2)
-        draw.rounded_rectangle((578, y-22, 742, y+22), 22, "#233246")
-        label(660, y, category[0 if russian else 1], 21, 148, GOLD)
+            draw.line((64, y - 64, 1376, y - 64), "#29313d", 2)
+        icon = category_icon(code)
+        image.paste(icon, (699, y - 41), icon)
+        label(draw, 720, y + 26, code, 31, 130, "display", GOLD, spacing=2)
+        for column, x, align in ((0, 589, "right"), (1, 851, "left")):
+            player, stats = sides[column][i]
+            label(draw, x, y - 24 if stats else y, player, 43, 535, "name", WHITE, align)
+            label(draw, x, y + 27, stats.upper(), 32, 535, "stats", MUTED, align)
+
     result = BytesIO()
     image.save(result, "JPEG", quality=94, subsampling=0)
     return result.getvalue()
@@ -699,7 +867,7 @@ def preview_cards(chat, state, query):
         stats = [
             {"PSPC": 21, "PSPA": 32, "PSPY": yards, "PSPT": 2, "PSPI": 1},
             {"PSRA": 17, "PSRY": 93, "PSRT": int(side)},
-            {"PRCP": 6, "PRYD": 112, "PRTD": 1},
+            {"PRRT": 6 if side == "1" else 8, "PRYD": 112, "PRTD": 1},
             {"PSTT": 8, "PSDS": int(side), "PDIT": 1},
         ]
         players.extend({"teamId": side, "name": name, "stats": line}
