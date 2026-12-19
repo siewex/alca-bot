@@ -22,7 +22,7 @@ class Cards(unittest.TestCase):
         self.state = {"icons": {}}
         self.enterContext(patch.object(main, "urlopen", side_effect=AssertionError("unexpected network")))
         self.enterContext(patch.object(main, "save", side_effect=AssertionError("unexpected save")))
-        self.enterContext(patch.object(main, "cached_badge", return_value=None))
+        self.enterContext(patch.object(main, "telegram", side_effect=AssertionError("unexpected Telegram")))
         self.enterContext(patch.object(main, "dataset", return_value={"season": 2026, "data": {"weeks": [WEEK]}}))
         self.enterContext(patch.object(main, "league_api", return_value={"data": {"players": PLAYERS}}))
 
@@ -82,3 +82,40 @@ class Cards(unittest.TestCase):
         self.assertEqual(main.match_conference(GAME, WEEK), "Big 12")
         self.assertIsNone(main.match_conference(dict(GAME, homeName="Arkansas"), WEEK))
         self.assertIsNone(main.match_conference(GAME, dict(label="National Championship")))
+
+    def test_badge_coverage_and_aliases(self):
+        names = {k for k in main.BADGES if not k.startswith("conf:")}
+        self.assertEqual(len(names), 138)
+        self.assertTrue(set(main.SCHOOLS) <= names)
+        self.assertEqual(set(main.BADGES) - names, {"conf:" + c for c in main.CONFERENCES})
+        for key in names:
+            self.assertEqual(main.school_key(main.BADGES[key]["name"]), key)
+        for name, key in [("Pittsburgh", "pitt"), ("Pitt", "pitt"), ("Utah", "utah"),
+                          ("Arkansas Razorbacks", "arkansas"), ("Arkansas St.", "arkansas state"),
+                          ("Illinois", "illinois"), ("Miami (OH)", "miami oh")]:
+            self.assertEqual(main.school_key(name), key)
+
+    @unittest.skipIf(main.graphics_error, "Pillow unavailable")
+    def test_all_vector_originals_and_renders(self):
+        for key, entry in main.BADGES.items():
+            with self.subTest(key=key):
+                svg = main.pack_bytes(f'svg/{entry["slug"]}.svg')
+                self.assertIn(b"<svg", svg)
+                self.assertNotIn(b"<image", svg)
+                mark = main.local_badge(key)
+                self.assertEqual(mark.mode, "RGBA")
+                self.assertEqual(max(mark.size), 768)
+                self.assertIsNotNone(mark.getbbox())
+
+    @unittest.skipIf(main.graphics_error, "Pillow unavailable")
+    def test_real_logos_in_both_preview_matchups(self):
+        self.state["icons"] = {"arkansas": "123", "utah": "456"}
+        for query in ("Illinois | Arkansas", "Utah | Pittsburgh"):
+            with self.subTest(query=query), patch.object(main, "paste_badge", wraps=main.paste_badge) as paste, \
+                    patch.object(main, "publish") as publish:
+                main.preview_cards("test", self.state, query)
+                publish.assert_called_once()
+                self.assertEqual(paste.call_count, 2)
+                for call, school in zip(paste.call_args_list, query.split(" | ")):
+                    self.assertIs(call.args[1], main.local_badge(main.school_key(school)))
+                    self.assertIsNotNone(call.args[1])

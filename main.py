@@ -19,6 +19,7 @@ from html import escape
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from zipfile import BadZipFile, ZipFile
 
 STATE = Path(__file__).with_name("alca-state.json")
 BASE = "https://dynastyrewired.com/api/developer/v1/leagues/cfb27-5385379/seasons/current/"
@@ -172,18 +173,25 @@ def leaders(players, team_id):
     return rows
 
 
-@lru_cache(maxsize=150)
-def logo(icon, telegram):
-    if not icon:
-        return None
-    sticker = telegram("getCustomEmojiStickers", custom_emoji_ids=[str(icon)])[0]
-    if sticker.get("is_animated") or sticker.get("is_video"):
-        sticker = sticker["thumbnail"]
-    path = telegram("getFile", file_id=sticker["file_id"])["file_path"]
-    with urlopen("https://api.telegram.org/file/bot" + os.environ["BOT_TOKEN"] + "/" + path, timeout=8) as r:
-        image = Image.open(BytesIO(r.read())).convert("RGBA")
-    image.thumbnail((288, 288), Image.Resampling.LANCZOS)
-    return image
+# The pack contains SVG originals and transparent 768px renders of the same
+# artwork. Pillow reads the renders directly, with no network or native SVG dependency.
+BADGE_PACK = Path(__file__).with_name("alca-hd.zip")
+
+
+def pack_bytes(member):
+    with ZipFile(BADGE_PACK) as archive:
+        return archive.read(member)
+
+
+def load_catalog():
+    try:
+        return json.loads(pack_bytes("catalog.json"))
+    except (OSError, KeyError, ValueError, BadZipFile) as exc:
+        print("ALCA: проверь файл alca-hd.zip рядом с main.py.", type(exc).__name__, flush=True)
+        return {}
+
+
+BADGES = load_catalog()
 
 
 # ALCA S14 uses custom conferences. Each group follows the league's team sheet.
@@ -217,16 +225,31 @@ SCHOOLS = {name.casefold(): (conference, icon)
            for conference, (_, schools) in CONFERENCES.items() for name, icon in schools.items()}
 ALIASES = {
     "cal": "california", "pittsburgh": "pitt", "unc": "north carolina", "vt": "virginia tech",
-    "mississippi st": "mississippi state", "miss state": "mississippi state", "miss st": "mississippi state",
-    "oregon st": "oregon state", "oklahoma st": "oklahoma state", "ok state": "oklahoma state",
-    "nc st": "nc state", "north carolina state": "nc state", "wvu": "west virginia",
+    "miss state": "mississippi state", "ok state": "oklahoma state",
+    "north carolina state": "nc state", "wvu": "west virginia",
     "southern methodist": "smu", "texas san antonio": "utsa", "mizzou": "missouri",
     "s carolina": "south carolina", "va tech": "virginia tech", "mississippi": "ole miss",
+    "ark": "arkansas", "pitt panthers": "pitt",
+    "connecticut": "uconn", "massachusetts": "umass",
+    "miami": "miami fl", "miami florida": "miami fl", "miami ohio": "miami oh",
+    "florida international": "fiu", "ul lafayette": "louisiana", "louisiana lafayette": "louisiana",
+    "ul monroe": "ulm", "louisiana monroe": "ulm", "la tech": "louisiana tech",
+    "southern mississippi": "southern miss", "fau": "florida atlantic", "usf": "south florida",
+    "ecu": "east carolina", "niu": "northern illinois", "jmu": "james madison", "wku": "western kentucky",
+    "app state": "appalachian state", "sam houston state": "sam houston", "sac state": "sacramento state",
+    "middle tennessee state": "middle tennessee",
+    "ndsu": "north dakota state", "san josé state": "san jose state", "texas a & m": "texas a&m",
+    "central florida": "ucf", "southern california": "usc",
 }
+# Also recognize full program names, e.g. "Arkansas Razorbacks".
+ALIASES.update({v["slug"].replace("-", " "): k for k, v in BADGES.items() if not k.startswith("conf:")})
 
 
 def school_key(name):
-    key = " ".join(name.casefold().replace(".", "").replace("-", " ").split())
+    key = re.sub(r"[.'’ʻ]", "", name.casefold())
+    key = " ".join(re.sub(r"[-()]", " ", key).split())
+    if key.endswith(" st"):
+        key = key[:-3] + " state"
     return ALIASES.get(key, key)
 
 
@@ -244,28 +267,18 @@ def match_conference(game, week):
     return away if away == home else None
 
 
-def cached_badge(icon, telegram):
-    if not icon or not str(icon).isdigit():
+@lru_cache(maxsize=8)
+def local_badge(key):
+    entry = BADGES.get(key)
+    if entry is None:
         return None
-    path = Path(__file__).with_name("alca-logos") / f"{icon}.png"
     try:
-        with Image.open(path) as src:
+        raw = pack_bytes(f'png/{entry["slug"]}.png')
+        with Image.open(BytesIO(raw)) as src:
             return src.convert("RGBA")
-    except OSError:
-        pass
-    try:
-        badge = logo(icon, telegram)
-    except (OSError, KeyError, ValueError, IndexError, RuntimeError) as exc:
-        print("ALCA logo", icon, type(exc).__name__, flush=True)
+    except (OSError, KeyError, ValueError, BadZipFile) as exc:
+        print("ALCA: ошибка эмблемы", key, type(exc).__name__, flush=True)
         return None
-    try:
-        path.parent.mkdir(exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        badge.save(tmp, format="PNG")
-        tmp.replace(path)
-    except OSError:
-        pass
-    return badge
 
 
 # Curated accents stay legible on a dark background, even for very dark team logos.
@@ -353,7 +366,7 @@ def fit_badge(badge, width, height):
 
 
 def paste_badge(image, badge, x, y, width, height, outline):
-    """Give transparent Telegram emoji a light keyline on dark team colors."""
+    """Keep the original colors visible against each team's background."""
     mark = fit_badge(badge, width, height)
     if mark is None:
         return False
@@ -444,14 +457,15 @@ def gold_shape(image, points):
     image.paste(GOLD, (left, top), alpha.resize((w, h), Image.Resampling.LANCZOS))
 
 
-def draw_scoreboard(image, game, week, season, state, telegram):
+def draw_scoreboard(image, game, week, season):
     draw = ImageDraw.Draw(image)
     records = {str(r["teamId"]): r.get("record") for r in week.get("records", [])}
     for side, home in (("away", False), ("home", True)):
         name = game[side + "Name"]
-        icon = school(name)[1] or state.get("icons", {}).get(name.lower())
-        badge = cached_badge(icon, telegram)
-        color = TEAM_COLORS.get(school_key(name), "#5882c4" if home else "#cc596c")
+        key = school_key(name)
+        badge = local_badge(key)
+        accent = BADGES.get(key, {}).get("color") or ("#5882c4" if home else "#cc596c")
+        color = TEAM_COLORS.get(key, accent)
         image.paste(team_panel(color, badge, home), (720 if home else 0, 0))
         cx = 1200 if home else 240
         if not paste_badge(image, badge, cx, 191, 245, 144, 4):
@@ -472,7 +486,7 @@ def draw_scoreboard(image, game, week, season, state, telegram):
     label(draw, 720, 55, f'{season}  /  {week["label"].upper()}', 29, 780, spacing=3)
     conference = match_conference(game, week)
     if conference:
-        badge = cached_badge(CONFERENCES[conference][0], telegram)
+        badge = local_badge("conf:" + conference)
         if not paste_badge(image, badge, 1330, 55, 102, 57, 2):
             label(draw, 1330, 55, conference.upper(), 34, 160, "display")
     # Keep both numbers at the same scale, including three-digit results.
@@ -488,9 +502,9 @@ def draw_scoreboard(image, game, week, season, state, telegram):
     label(draw, 720, 354, "FINAL", 30, 137, "name", "#10141c", spacing=3)
 
 
-def render(game, box, week, season, state, telegram):
+def render(game, box, week, season, state=None, telegram=None):
     image = Image.new("RGB", (1440, 1030), "#10141c")
-    draw_scoreboard(image, game, week, season, state, telegram)
+    draw_scoreboard(image, game, week, season)
     draw = ImageDraw.Draw(image)
     for start, end in [(64, 551), (889, 1376)]:
         draw.line((start, 474, end, 474), "#353d49", 2)
@@ -693,7 +707,7 @@ COMMANDS = {
 }
 DATASETS = {"schedule", "rankings", "postseason", "recruiting", "coaches", "awards", "rosters", "box-scores"}
 ADMIN = {"preview": "Тест карточек · /preview SMU | Arkansas",
-         "setemoji": "Логотип · /setemoji Oregon", "export": "Полные данные API · /export",
+         "setemoji": "Эмодзи в тексте · /setemoji Oregon", "export": "Полные данные API · /export",
          "webhook": "Статус вебхука · test для тестовой доставки"}
 
 
@@ -852,10 +866,11 @@ def preview_cards(chat, state, query):
 
     games = [("SMU", "Arkansas"), ("SMU", "Oregon")]
     if query:
-        names = {icon: name for _, teams in CONFERENCES.values() for name, icon in teams.items()}
-        selected = [names.get(school(part.strip())[1]) for part in query.split("|")]
+        names = {school_key(name): name for _, teams in CONFERENCES.values() for name in teams}
+        names.update({k: v["name"] for k, v in BADGES.items() if not k.startswith("conf:")})
+        selected = [names.get(school_key(part)) for part in query.split("|")]
         if len(selected) != 2 or not all(selected) or selected[0] == selected[1]:
-            return send("Укажи две разные команды ALCA S14. Пример /preview SMU | Arkansas", chat)
+            return send("Укажи две разные команды. Пример /preview Illinois | Arkansas", chat)
         games = [selected]
     week = {"label": "DEMO", "records": [{"teamId": "1", "record": "2-1"},
                                          {"teamId": "2", "record": "3-0"}]}
